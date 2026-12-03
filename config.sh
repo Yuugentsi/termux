@@ -10,7 +10,9 @@ DIM=""
 RED=""
 RESET=""
 FAILED_STEPS=()
+COMPLETED_STEPS=()
 ANIMATED=false
+HISTORY_COUNT=0
 
 if [[ -t 1 && -z "${NO_COLOR+x}" && "${TERM:-dumb}" != "dumb" ]]; then
     BOLD=$'\e[1m'
@@ -57,56 +59,93 @@ render_status() {
     fi
 }
 
+size_kb() {
+    local num="$1" unit="$2" int frac
+    int="${num%%.*}"
+    frac=0
+    [[ "$num" == *.* ]] && frac="${num#*.}" && frac="${frac:0:1}"
+    frac="${frac:-0}"
+    case "$unit" in
+        B) echo $((int / 1024)) ;;
+        kB) echo $(((int * 10 + frac) / 10)) ;;
+        MB) echo $(((int * 10 + frac) * 1024 / 10)) ;;
+        GB) echo $(((int * 10 + frac) * 1024 * 1024 / 10)) ;;
+    esac
+}
+
+mb_text() {
+    printf '%d.%d' $(($1 / 1024)) $(((($1 * 10) / 1024) % 10))
+}
+
 run() {
-    local label="$1" log_file pid frame=0 result=0 detail width rendered log_fd char line="" latest="" count
-    width=${COLUMNS:-80}
-    [[ "$width" =~ ^[0-9]+$ ]] || width=80
-    ((width > 8)) || width=80
+    local label="$1" log_file pid frame=0 result=0 detail width rendered content raw latest="" suffix started=$SECONDS elapsed
+    local dl_total dl_done need_unit need_num
+    local rows cols
+    read -r rows cols < <(stty size 2>/dev/null) || true
+    width=${cols:-${COLUMNS:-80}}
+    [[ "$width" =~ ^[0-9]+$ ]] && ((width > 8)) || width=80
+    ((width -= 1))
     local -a frames=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
     shift
     log_file=$(mktemp)
     (
         set -euo pipefail
-        "$@"
+        if [[ "$(type -t "$1")" == file ]] && command -v stdbuf >/dev/null 2>&1; then
+            stdbuf -oL -eL "$@"
+        else
+            "$@"
+        fi
     ) >"$log_file" 2>&1 &
     pid=$!
-    exec {log_fd}<"$log_file"
     if "$ANIMATED"; then
         printf '\033[?25l'
         while kill -0 "$pid" 2>/dev/null; do
-            count=0
-            while ((count < 4096)) && IFS= read -r -N 1 -t 0.001 -u "$log_fd" char; do
-                count=$((count + 1))
-                case "$char" in
-                    $'\n'|$'\r')
-                        case "$line" in
-                            ""|*[Nn]o\ change*|*[Tt]here\ is\ nothing\ to\ do*) ;;
-                            *) latest="$line" ;;
-                        esac
-                        line=""
-                        ;;
-                    *)
-                        if [[ "$char" != [[:cntrl:]] ]]; then
-                            line+="$char"
-                            line="${line: -512}"
-                        fi
-                        ;;
+            content=$(<"$log_file")
+            content="${content//$'\r'/$'\n'}"
+            dl_total=0
+            dl_done=0
+            while IFS= read -r raw; do
+                if [[ "$raw" =~ ^Need\ to\ get\ ([0-9.]+)\ (kB|MB|GB)\ of ]]; then
+                    dl_total=$(size_kb "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}")
+                elif [[ "$raw" =~ ^Get:[0-9]+\ .*\[([0-9.]+)\ (kB|MB|B)\]$ ]]; then
+                    dl_done=$((dl_done + $(size_kb "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}")))
+                elif [[ "$raw" =~ ^Downloading\ .*\(([0-9.]+)\ (kB|MB|B)\)$ ]]; then
+                    dl_done=$((dl_done + $(size_kb "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}")))
+                fi
+                case "$raw" in
+                    ""|*[Nn]o\ change*|*[Tt]here\ is\ nothing\ to\ do*) ;;
+                    *) latest="$raw" ;;
                 esac
-            done
+            done <<< "$content"
             detail="${latest:-$label}"
-            rendered=$(render_status "$detail" "${frames[frame % 10]}" "$width")
-            printf '\r%s\033[K' "$rendered"
+            if ((dl_total > 0)); then
+                printf '\r\033[K  %s%s%s %s⇣ %s/%s MB%s | %.*s' "$ACCENT" "${frames[frame % 10]}" "$RESET" "$DIM" "$(mb_text "$dl_done")" "$(mb_text "$dl_total")" "$RESET" "$((width - 30))" "$detail"
+            elif ((dl_done > 0)); then
+                printf '\r\033[K  %s%s%s %s⇣ %s MB%s | %.*s' "$ACCENT" "${frames[frame % 10]}" "$RESET" "$DIM" "$(mb_text "$dl_done")" "$RESET" "$((width - 26))" "$detail"
+            else
+                if [[ -n "$latest" ]]; then
+                    rendered=$(render_status "$detail" "${frames[frame % 10]}" "$((width - 10))")
+                else
+                    rendered="  ${ACCENT}${frames[frame % 10]}${RESET} ${label}"
+                fi
+                elapsed=$((SECONDS - started))
+                printf '\r\033[K%s %s%02d:%02d%s' "$rendered" "$DIM" "$((elapsed / 60))" "$((elapsed % 60))" "$RESET"
+            fi
             frame=$((frame + 1))
             sleep 0.08 2>/dev/null || true
         done
     fi
-    exec {log_fd}<&-
     wait "$pid" || result=$?
     if "$ANIMATED"; then
-        printf '\r\033[?25h'
+        printf '\r\033[K\033[?25h'
     fi
     if ((result == 0)); then
-        printf '  %s✓%s %s' "$GREEN" "$RESET" "$label"
+        COMPLETED_STEPS+=("$label")
+        local shade="" fade=$((HISTORY_COUNT * 12))
+        ((fade > 70)) && fade=70
+        "$ANIMATED" && printf -v shade '\e[38;2;%d;%d;%dm' "$((90 + fade))" "$((93 + fade))" "$((98 + fade))"
+        HISTORY_COUNT=$((HISTORY_COUNT + 1))
+        printf '  %s✓%s %s%s%s' "$GREEN" "$RESET" "$shade" "$label" "$RESET"
         if "$ANIMATED"; then printf '\033[K'; fi
         printf '\n'
     else
@@ -118,21 +157,48 @@ run() {
             printf '%s\n' "$line" >&2
         done < "$log_file"
     fi
+    printf '\n== %s ==\n%s\n' "$label" "$(<"$log_file")" >> "$HOME/termux-setup.log" 2>/dev/null || true
     rm -f "$log_file" 2>/dev/null || true
     return 0
 }
 
 finish() {
+    local rule item
+    printf -v rule '%*s' 36 ''
+    rule="${rule// /━}"
+    if "$ANIMATED"; then printf '\033[2J\033[H'; fi
+    printf '\n  %s%s%s\n' "$DIM" "$rule" "$RESET"
+    local -a packages=()
+    for item in "${COMPLETED_STEPS[@]}"; do
+        if [[ "$item" =~ ^Installing\ ([^\ ]+)\ · ]]; then
+            packages+=("${BASH_REMATCH[1]}")
+        else
+            printf '  %s✓%s %s\n' "$GREEN" "$RESET" "$item"
+        fi
+    done
+    if ((${#packages[@]})); then
+        printf '  %s✓%s %s  %s%s%s\n' "$GREEN" "$RESET" "${#packages[@]}" "$DIM" "${packages[*]}" "$RESET"
+    fi
+    printf '  %s%s%s\n' "$DIM" "$rule" "$RESET"
     if ((${#FAILED_STEPS[@]})); then
-        printf '\n  %sSetup finished with %s failed step(s):%s\n' "$RED" "${#FAILED_STEPS[@]}" "$RESET" >&2
-        printf '  ✗ %s\n' "${FAILED_STEPS[@]}" >&2
+        printf '  %s✗ %s failed%s\n' "$RED" "${#FAILED_STEPS[@]}" "$RESET" >&2
+        for item in "${FAILED_STEPS[@]}"; do
+            printf '  %s✗%s %s\n' "$RED" "$RESET" "$item" >&2
+        done
+        printf '  %s📜 ~/termux-setup.log%s\n\n' "$DIM" "$RESET" >&2
         return 1
     fi
-    printf '\n  %s✓%s Setup complete.\n\n' "$GREEN" "$RESET"
+    printf '  %s✓%s\n\n' "$GREEN" "$RESET"
 }
 
 header() {
     printf '\n  %s%s◈  termux%s  %s/  %s%s\n\n' "$BOLD" "$ACCENT" "$RESET" "$DIM" "$1" "$RESET"
+}
+
+system_update() {
+    run "Selecting fastest mirror" select_mirror
+    run "Updating package index" pkg update -y
+    run "Upgrading packages" pkg upgrade -y
 }
 
 select_mirror() {
@@ -208,9 +274,10 @@ apply_config() {
 }
 
 install_apps() {
-    local package
+    local package index=0 total=$#
     for package in "$@"; do
-        run "Installing $package" pkg install -y "$package"
+        index=$((index + 1))
+        run "Installing $package · $index/$total" pkg install -y "$package"
     done
 }
 
@@ -231,16 +298,21 @@ install_downloader() {
     esac
 }
 
+simulate_package() {
+    local package="$1" index="$2" total="$3" percent
+    for percent in 15 45 75 100; do
+        printf 'Downloading %s · %s/%s · %s%%\n' "$package" "$index" "$total" "$percent"
+        sleep 0.08
+    done
+    printf 'Installing %s · %s/%s · 100%%\n' "$package" "$index" "$total"
+    sleep 0.12
+}
+
 simulate_apps() {
-    local package percent index=0 total=${#PACKAGES[@]}
+    local package index=0 total=${#PACKAGES[@]}
     for package in "${PACKAGES[@]}"; do
         index=$((index + 1))
-        for percent in 15 45 75 100; do
-            printf 'Downloading %s · %s/%s · %s%%\n' "$package" "$index" "$total" "$percent"
-            sleep 0.08
-        done
-        printf 'Installing %s · %s/%s · 100%%\n' "$package" "$index" "$total"
-        sleep 0.12
+        run "Installing $package · $index/$total" simulate_package "$package" "$index" "$total"
     done
 }
 
@@ -248,10 +320,10 @@ preview() {
     header "preview · simulation"
     run "Fastest mirror selected" sleep 0.5
     run "Package index updated" sleep 0.5
-    run "Apps installed" simulate_apps
+    simulate_apps
     run "Fish configured" sleep 0.5
     run "Configuration applied" sleep 0.5
-    printf '\n  %s✓%s Preview complete.\n\n' "$GREEN" "$RESET"
+    finish
 }
 
 case "${1:-}" in
@@ -275,7 +347,7 @@ printf '  %s02%s  Mirror and updates\n' "$ACCENT" "$RESET"
 printf '  %s03%s  Apply configuration\n' "$ACCENT" "$RESET"
 printf '  %s04%s  Choose apps\n' "$ACCENT" "$RESET"
 printf '  %s05%s  Set up Fish\n' "$ACCENT" "$RESET"
-printf '  %s06%s  Install all download tools\n\n' "$ACCENT" "$RESET"
+printf '  %s06%s  Download tools  %s aria2 · yt-dlp · gallery-dl%s\n\n' "$ACCENT" "$RESET" "$DIM" "$RESET"
 printf '  %s›%s ' "$ACCENT" "$RESET"
 read -r choice
 printf '\n'
@@ -325,17 +397,13 @@ case "$choice" in
             step "Grant storage access in the Android prompt"
             run "Storage access requested" termux-setup-storage
         fi
-        run "Selecting fastest mirror" select_mirror
-        run "Updating package index" pkg update -y
-        run "Upgrading packages" pkg upgrade -y
+        system_update
         install_apps "${PACKAGES[@]}"
         run "Setting Fish as default shell" chsh -s fish
         run "Applying configuration" apply_config
         ;;
     2)
-        run "Selecting fastest mirror" select_mirror
-        run "Updating package index" pkg update -y
-        run "Upgrading packages" pkg upgrade -y
+        system_update
         ;;
     3)
         if ! command -v git >/dev/null 2>&1; then
@@ -344,18 +412,20 @@ case "$choice" in
         run "Applying configuration" apply_config
         ;;
     4)
-        run "Selecting fastest mirror" select_mirror
-        run "Updating package index" pkg update -y
-        run "Upgrading packages" pkg upgrade -y
+        system_update
         install_apps "${selected[@]}"
         ;;
     5)
         run "Installing Fish" pkg install -y fish
         run "Setting Fish as default shell" chsh -s fish
-        ;;    6)
+        ;;
+    6)
         run "Updating package index" pkg update -y
-        for app in yt-dlp aria2 gallery-dl; do
-            run "Installing $app" install_downloader "$app"
+        tools=(yt-dlp aria2 gallery-dl)
+        index=0
+        for app in "${tools[@]}"; do
+            index=$((index + 1))
+            run "Installing $app · $index/${#tools[@]}" install_downloader "$app"
         done
         ;;
 
