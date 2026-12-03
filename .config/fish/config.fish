@@ -1,5 +1,7 @@
 set -g fish_greeting
 
+command -q termux-wake-lock; and termux-wake-lock &>/dev/null &
+
 cd /storage/emulated/0/
 abbr -a sd /storage/emulated/0
 abbr -a termux /storage/emulated/0/termux

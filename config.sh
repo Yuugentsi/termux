@@ -89,6 +89,29 @@ tick() {
     fi
 }
 
+NETWORK_ERRORS='Failed to fetch|Temporary failure|Could not resolve|Connection timed out|Connection failed|Connection reset|Unable to connect|Network is unreachable|Hash Sum mismatch|Read timed out|ConnectionError|ReadTimeoutError'
+
+with_retry() {
+    local attempt=0 status out
+    out=$(mktemp)
+    while :; do
+        status=0
+        "$@" 2>&1 | tee "$out" || status=${PIPESTATUS[0]}
+        if ((status == 0 || attempt >= 2)) || ! grep -qE "$NETWORK_ERRORS" "$out"; then
+            rm -f "$out"
+            return "$status"
+        fi
+        attempt=$((attempt + 1))
+        printf '↻ Network error · retry %s/2\n' "$attempt"
+        sleep $((attempt * 2))
+    done
+}
+
+notify() {
+    command -v termux-notification >/dev/null 2>&1 || return 0
+    timeout 5 termux-notification --id termux-setup --title "Termux setup" --content "$1" >/dev/null 2>&1 || true
+}
+
 run() {
     local label="$1" log_file pid frame=0 result=0 detail width content raw latest="" started=$SECONDS elapsed
     local dl_total=0 dl_done=0 parsed=0 count i done_text total_text KB
@@ -104,9 +127,9 @@ run() {
     (
         set -euo pipefail
         if [[ "$(type -t "$1")" == file ]] && command -v stdbuf >/dev/null 2>&1; then
-            stdbuf -oL -eL "$@"
+            with_retry stdbuf -oL -eL "$@"
         else
-            "$@"
+            with_retry "$@"
         fi
     ) >"$log_file" 2>&1 &
     pid=$!
@@ -364,10 +387,12 @@ preview() {
     finish
 }
 
+choice=""
 case "${1:-}" in
     --preview) preview; exit 0 ;;
+    --full) choice=1 ;;
     --help|-h)
-        printf 'Usage: bash %s [--preview | --help]\n' "$0"
+        printf 'Usage: bash %s [--full | --preview | --help]\n' "$0"
         exit 0
         ;;
     "") ;;
@@ -379,16 +404,20 @@ if [[ -z "${PREFIX:-}" ]] || ! command -v pkg >/dev/null 2>&1; then
     exit 1
 fi
 
+termux-wake-lock >/dev/null 2>&1 || true
+
 header "setup"
-printf '  %s01%s  Full setup\n' "$ACCENT" "$RESET"
-printf '  %s02%s  Mirror and updates\n' "$ACCENT" "$RESET"
-printf '  %s03%s  Apply configuration\n' "$ACCENT" "$RESET"
-printf '  %s04%s  Choose apps\n' "$ACCENT" "$RESET"
-printf '  %s05%s  Set up Fish\n' "$ACCENT" "$RESET"
-printf '  %s06%s  Download tools  %s aria2 · yt-dlp · gallery-dl%s\n\n' "$ACCENT" "$RESET" "$DIM" "$RESET"
-printf '  %s›%s ' "$ACCENT" "$RESET"
-read -r choice
-printf '\n'
+if [[ -z "$choice" ]]; then
+    printf '  %s01%s  Full setup\n' "$ACCENT" "$RESET"
+    printf '  %s02%s  Mirror and updates\n' "$ACCENT" "$RESET"
+    printf '  %s03%s  Apply configuration\n' "$ACCENT" "$RESET"
+    printf '  %s04%s  Choose apps\n' "$ACCENT" "$RESET"
+    printf '  %s05%s  Set up Fish\n' "$ACCENT" "$RESET"
+    printf '  %s06%s  Download tools  %s aria2 · yt-dlp · gallery-dl%s\n\n' "$ACCENT" "$RESET" "$DIM" "$RESET"
+    printf '  %s›%s ' "$ACCENT" "$RESET"
+    read -r choice
+    printf '\n'
+fi
 
 case "$choice" in
     1|2|3|4|5|6) ;;
@@ -469,4 +498,9 @@ case "$choice" in
 
 esac
 
-finish
+if finish; then
+    notify "Setup complete"
+else
+    notify "Setup finished with errors"
+    exit 1
+fi
