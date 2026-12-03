@@ -66,20 +66,33 @@ size_kb() {
     [[ "$num" == *.* ]] && frac="${num#*.}" && frac="${frac:0:1}"
     frac="${frac:-0}"
     case "$unit" in
-        B) echo $((int / 1024)) ;;
-        kB) echo $(((int * 10 + frac) / 10)) ;;
-        MB) echo $(((int * 10 + frac) * 1024 / 10)) ;;
-        GB) echo $(((int * 10 + frac) * 1024 * 1024 / 10)) ;;
+        B) KB=$((int / 1024)) ;;
+        kB) KB=$(((int * 10 + frac) / 10)) ;;
+        MB) KB=$(((int * 10 + frac) * 1024 / 10)) ;;
+        GB) KB=$(((int * 10 + frac) * 1024 * 1024 / 10)) ;;
+        *) KB=0 ;;
     esac
 }
 
 mb_text() {
-    printf '%d.%d' $(($1 / 1024)) $(((($1 * 10) / 1024) % 10))
+    printf -v "$1" '%d.%d' $(($2 / 1024)) $(((($2 * 10) / 1024) % 10))
+}
+
+tick() {
+    if [[ -z "${TICK_FD:-}" ]]; then
+        exec {TICK_FD}<> <(:) 2>/dev/null || TICK_FD=none
+    fi
+    if [[ "$TICK_FD" == none ]]; then
+        sleep "$1" 2>/dev/null || true
+    else
+        read -rt "$1" -u "$TICK_FD" _ || true
+    fi
 }
 
 run() {
-    local label="$1" log_file pid frame=0 result=0 detail width rendered content raw latest="" suffix started=$SECONDS elapsed
-    local dl_total dl_done need_unit need_num
+    local label="$1" log_file pid frame=0 result=0 detail width content raw latest="" started=$SECONDS elapsed
+    local dl_total=0 dl_done=0 parsed=0 count i done_text total_text KB
+    local -a lines=()
     local rows cols
     read -r rows cols < <(stty size 2>/dev/null) || true
     width=${cols:-${COLUMNS:-80}}
@@ -102,37 +115,47 @@ run() {
         while kill -0 "$pid" 2>/dev/null; do
             content=$(<"$log_file")
             content="${content//$'\r'/$'\n'}"
-            dl_total=0
-            dl_done=0
-            while IFS= read -r raw; do
+            mapfile -t lines <<< "$content"
+            count=${#lines[@]}
+            for ((i = parsed; i < count; i++)); do
+                raw=${lines[i]}
                 if [[ "$raw" =~ ^Need\ to\ get\ ([0-9.]+)\ (kB|MB|GB)\ of ]]; then
-                    dl_total=$(size_kb "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}")
-                elif [[ "$raw" =~ ^Get:[0-9]+\ .*\[([0-9.]+)\ (kB|MB|B)\]$ ]]; then
-                    dl_done=$((dl_done + $(size_kb "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}")))
-                elif [[ "$raw" =~ ^Downloading\ .*\(([0-9.]+)\ (kB|MB|B)\)$ ]]; then
-                    dl_done=$((dl_done + $(size_kb "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}")))
+                    size_kb "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+                    dl_total=$KB
+                elif [[ "$raw" =~ ^Get:[0-9]+\ .*\[([0-9.]+)\ (kB|MB|B)\]$ ]] || [[ "$raw" =~ ^Downloading\ .*\(([0-9.]+)\ (kB|MB|B)\)$ ]]; then
+                    size_kb "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+                    dl_done=$((dl_done + KB))
+                elif ((i == count - 1)); then
+                    break
                 fi
-                case "$raw" in
+                parsed=$((i + 1))
+            done
+            for ((i = count - 1; i >= 0; i--)); do
+                case "${lines[i]}" in
                     ""|*[Nn]o\ change*|*[Tt]here\ is\ nothing\ to\ do*) ;;
-                    *) latest="$raw" ;;
+                    *) latest=${lines[i]}; break ;;
                 esac
-            done <<< "$content"
+            done
             detail="${latest:-$label}"
             if ((dl_total > 0)); then
-                printf '\r\033[K  %s%s%s %s⇣ %s/%s MB%s | %.*s' "$ACCENT" "${frames[frame % 10]}" "$RESET" "$DIM" "$(mb_text "$dl_done")" "$(mb_text "$dl_total")" "$RESET" "$((width - 30))" "$detail"
+                mb_text done_text "$dl_done"
+                mb_text total_text "$dl_total"
+                printf '\r\033[K  %s%s%s %s⇣ %s/%s MB%s | %.*s' "$ACCENT" "${frames[frame % 10]}" "$RESET" "$DIM" "$done_text" "$total_text" "$RESET" "$((width - 30))" "$detail"
             elif ((dl_done > 0)); then
-                printf '\r\033[K  %s%s%s %s⇣ %s MB%s | %.*s' "$ACCENT" "${frames[frame % 10]}" "$RESET" "$DIM" "$(mb_text "$dl_done")" "$RESET" "$((width - 26))" "$detail"
+                mb_text done_text "$dl_done"
+                printf '\r\033[K  %s%s%s %s⇣ %s MB%s | %.*s' "$ACCENT" "${frames[frame % 10]}" "$RESET" "$DIM" "$done_text" "$RESET" "$((width - 26))" "$detail"
             else
+                printf '\r\033[K'
                 if [[ -n "$latest" ]]; then
-                    rendered=$(render_status "$detail" "${frames[frame % 10]}" "$((width - 10))")
+                    render_status "$detail" "${frames[frame % 10]}" "$((width - 10))"
                 else
-                    rendered="  ${ACCENT}${frames[frame % 10]}${RESET} ${label}"
+                    printf '  %s%s%s %s' "$ACCENT" "${frames[frame % 10]}" "$RESET" "$label"
                 fi
                 elapsed=$((SECONDS - started))
-                printf '\r\033[K%s %s%02d:%02d%s' "$rendered" "$DIM" "$((elapsed / 60))" "$((elapsed % 60))" "$RESET"
+                printf ' %s%02d:%02d%s' "$DIM" "$((elapsed / 60))" "$((elapsed % 60))" "$RESET"
             fi
             frame=$((frame + 1))
-            sleep 0.08 2>/dev/null || true
+            tick 0.08
         done
     fi
     wait "$pid" || result=$?
@@ -141,7 +164,7 @@ run() {
     fi
     if ((result == 0)); then
         COMPLETED_STEPS+=("$label")
-        local shade="" fade=$((HISTORY_COUNT * 12))
+        local shade="" fade=$((HISTORY_COUNT * 6))
         ((fade > 70)) && fade=70
         "$ANIMATED" && printf -v shade '\e[38;2;%d;%d;%dm' "$((90 + fade))" "$((93 + fade))" "$((98 + fade))"
         HISTORY_COUNT=$((HISTORY_COUNT + 1))
@@ -197,8 +220,8 @@ header() {
 
 system_update() {
     run "Selecting fastest mirror" select_mirror
-    run "Updating package index" pkg update -y
-    run "Upgrading packages" pkg upgrade -y
+    run "Updating package index" apt-get update
+    run "Upgrading packages" apt-get -y full-upgrade
 }
 
 select_mirror() {
@@ -273,11 +296,26 @@ apply_config() {
     fi
 }
 
+is_installed() {
+    [[ "$(dpkg-query -W -f='${db:Status-Abbrev}' "$1" 2>/dev/null)" == ii* ]]
+}
+
 install_apps() {
     local package index=0 total=$#
+    local -a missing=()
+    for package in "$@"; do
+        is_installed "$package" || missing+=("$package")
+    done
+    if ((${#missing[@]} > 1)); then
+        run "Downloading ${#missing[@]} packages" apt-get install -y --download-only "${missing[@]}"
+    fi
     for package in "$@"; do
         index=$((index + 1))
-        run "Installing $package · $index/$total" pkg install -y "$package"
+        if is_installed "$package"; then
+            run "Installing $package · $index/$total" true
+        else
+            run "Installing $package · $index/$total" apt-get install -y "$package"
+        fi
     done
 }
 
