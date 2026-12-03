@@ -404,8 +404,6 @@ if [[ -z "${PREFIX:-}" ]] || ! command -v pkg >/dev/null 2>&1; then
     exit 1
 fi
 
-termux-wake-lock >/dev/null 2>&1 || true
-
 header "setup"
 if [[ -z "$choice" ]]; then
     printf '  %s01%s  Full setup\n' "$ACCENT" "$RESET"
@@ -455,15 +453,28 @@ if [[ "$choice" == 4 ]]; then
     printf '\n'
 fi
 
+if [[ ! -r /storage/emulated/0 ]]; then
+    step "Grant storage access in the Android prompt"
+    termux-setup-storage >/dev/null 2>&1 || true
+    for _ in $(seq 120); do
+        [[ -r /storage/emulated/0 ]] && break
+        tick 0.5
+    done
+    if [[ -r /storage/emulated/0 ]]; then
+        printf '  %s✓%s Storage access granted\n' "$GREEN" "$RESET"
+    else
+        printf '  %s↻ Storage access not granted, continuing%s\n' "$DIM" "$RESET"
+    fi
+fi
+
+step "Allow Termux to ignore battery optimization"
+termux-wake-lock >/dev/null 2>&1 || true
+
 export DEBIAN_FRONTEND=noninteractive TERMUX_PKG_NO_MIRROR_SELECT=true
 run "Preparing Termux" prepare_termux
 
 case "$choice" in
     1)
-        if [[ ! -d "$HOME/storage" ]]; then
-            step "Grant storage access in the Android prompt"
-            run "Storage access requested" termux-setup-storage
-        fi
         system_update
         install_apps "${PACKAGES[@]}"
         run "Setting Fish as default shell" chsh -s fish
